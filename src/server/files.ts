@@ -3,6 +3,7 @@ import { hasActiveMeetings } from "@/server/meeting-sessions"
 import {
   REMOTE_ROOT,
   SshError,
+  fetchSearchIndex,
   fetchTree,
   findEntry,
   getCurrentHost,
@@ -15,6 +16,7 @@ import {
   resolveRemotePath,
   runRemote,
   searchRemote,
+  searchRemoteContents,
   setSshHost,
   shellQuote,
   writeRemoteFile,
@@ -25,7 +27,8 @@ import {
   assertEditableHtmlCompanion,
   resolveHtmlCompanionPath,
 } from "@/lib/html-file-bridge"
-import type { RemoteEntry, SearchResult, SshConfigHost } from "@/server/ssh"
+import type { SearchIndex, SearchResult } from "@/lib/file-search"
+import type { RemoteEntry, SshConfigHost } from "@/server/ssh"
 
 const MAX_TEXT_BYTES = 4 * 1024 * 1024
 
@@ -404,6 +407,26 @@ export const searchFiles = createServerFn()
   .handler(async ({ data }): Promise<Array<SearchResult>> => {
     return searchRemote(data.query)
   })
+
+export const getSearchIndex = createServerFn().handler(
+  async (): Promise<SearchIndex> => (await fetchSearchIndex()).value
+)
+
+export const searchFileContents = createServerFn()
+  .inputValidator((data: { query: string }) => data)
+  .handler(async ({ data }): Promise<Array<SearchResult>> => {
+    return searchRemoteContents(data.query)
+  })
+
+/** What lives at an exact path, or null — covers the files search skips. */
+export const lookUpPath = createServerFn()
+  .inputValidator((data: { path: string }) => data)
+  .handler(
+    async ({ data }): Promise<Pick<RemoteEntry, "path" | "type"> | null> => {
+      const entry = (await findEntry(data.path)).value
+      return entry && { path: entry.path, type: entry.type }
+    }
+  )
 
 /** Load the complete folder list only when the move dialog needs it. The
  * sidebar itself is lazy and never pays for this global scan. */

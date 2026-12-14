@@ -55,7 +55,8 @@ import {
 import { useWorkspace } from "@/lib/use-tree"
 import type { QueryClient } from "@tanstack/react-query"
 import type { BrowseResult, FileView as FileData } from "@/server/files"
-import type { RemoteEntry, SearchResult } from "@/server/ssh"
+import type { SearchResult } from "@/lib/file-search"
+import type { RemoteEntry } from "@/server/ssh"
 
 // Heavy renderers (react-markdown, highlight.js) load in their own chunk
 // so plain folder browsing never pays for them.
