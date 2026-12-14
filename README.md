@@ -66,7 +66,7 @@ reach over SSH, Sshelf is meant to be the front door to it.
   highlighting. HTML tools can persist state in a text companion file through
   a restricted `postMessage` bridge.
 - **Quick open** — ⌘P / Ctrl+P opens a command palette that searches file names
-  and contents across the server.
+  and contents across the server, or opens a path you paste.
 
 ## Quick start
 

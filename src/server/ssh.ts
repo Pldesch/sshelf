@@ -2,6 +2,8 @@ import { execFile, spawn } from "node:child_process"
 import { readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { matchNames, mergeSearchResults } from "@/lib/file-search"
+import type { SearchIndex, SearchResult } from "@/lib/file-search"
 
 // The remote directory the explorer is rooted at. Override with
 // SSHELF_REMOTE_ROOT (should be an absolute path); defaults to /home/ubuntu.
@@ -445,6 +447,7 @@ export function invalidateRemotePath(relativePath: string, oldPath?: string) {
     (value): value is string => typeof value === "string"
   )
   invalidateRemoteCacheKey("tree:all")
+  invalidateRemoteCacheKey("tree:search")
   for (const path of paths) {
     invalidateRemoteCacheKey(`entry:${path}`)
     invalidateRemoteCacheKey(`file:${path}`)
@@ -528,8 +531,8 @@ function parseFindEntries(output: string): Array<RemoteEntry> {
   return entries
 }
 
-/** Fetch the complete visible tree only for global search and the move-folder
- * picker. Normal browsing and the sidebar use lazy direct-directory reads. */
+/** Fetch the complete visible tree only for the move-folder picker. Normal
+ * browsing and the sidebar use lazy direct-directory reads. */
 export async function fetchTree(): Promise<CachedResult<Array<RemoteEntry>>> {
   return withCache("tree:all", TREE_TTL_MS, async () => {
     const output = await runRemote(
@@ -593,92 +596,82 @@ export async function readRemoteFile(
   )
 }
 
-export interface SearchResult {
-  path: string
-  type: "dir" | "file"
-  matchedBy: "name" | "content"
-  /** For content matches: the matching line, trimmed to context around the hit. */
-  snippet?: string
+// Claude Code keeps transcripts, plugins, and file history in ~/.claude: often
+// gigabytes that would drown out the workspace and make a search time out.
+// Project-level .claude folders are small and stay searchable.
+const SEARCH_PRUNE_EXPRESSION =
+  `\\( -path "$HOME/.claude" -o -name '.*' ! \\( ${VISIBLE_DOT_DIRECTORY_TEST} \\) ` +
+  `-o ${FIND_PRUNE_EXPRESSION} \\) -prune`
+const SEARCHABLE_CONTENT_TEST = ["md", "txt", "json", "jsonl", "html"]
+  .map((extension) => `-name '*.${extension}'`)
+  .join(" -o ")
+// Must stay below COMMAND_TIMEOUT_MS: a slow search then returns what it found
+// so far, instead of being killed and tripping the circuit breaker.
+const CONTENT_SEARCH_TIMEOUT_S = 8
+const MAX_CONTENT_MATCHES = 40
+
+/** Every path that file search covers, without sizes or dates. */
+export async function fetchSearchIndex(): Promise<CachedResult<SearchIndex>> {
+  return withCache("tree:search", TREE_TTL_MS, async () => {
+    const output = await runRemote(
+      `find ${shellQuote(REMOTE_ROOT)} -mindepth 1 ${SEARCH_PRUNE_EXPRESSION} ` +
+        `-o \\( -type d -printf '%P/\\n' -o -type f -printf '%P\\n' \\)`
+    )
+    return output.split("\n").filter(Boolean)
+  })
 }
 
+/** Files whose text contains `query`, with a snippet around the first hit. */
+export async function searchRemoteContents(
+  query: string
+): Promise<Array<SearchResult>> {
+  const cleaned = query.trim()
+  if (!cleaned) return []
+
+  // `-m1` keeps the first hit per file, `-HZ` prints "PATH\0matching line"
+  // (NUL keeps paths with colons unambiguous) so we can show a snippet.
+  const output = await runRemote(
+    `find ${shellQuote(REMOTE_ROOT)} -mindepth 1 ${SEARCH_PRUNE_EXPRESSION} ` +
+      `-o -type f \\( ${SEARCHABLE_CONTENT_TEST} \\) -print0 | ` +
+      `timeout ${CONTENT_SEARCH_TIMEOUT_S} xargs -0 -r ` +
+      `grep -F -m1 -HIiZ --line-buffered -e ${shellQuote(cleaned)} 2>/dev/null | ` +
+      `head -${MAX_CONTENT_MATCHES}`
+  )
+  const results: Array<SearchResult> = []
+  for (const record of output.split("\n")) {
+    const nul = record.indexOf("\0")
+    if (nul === -1) continue
+    const absolute = record.slice(0, nul)
+    if (!absolute.startsWith(`${REMOTE_ROOT}/`)) continue
+    results.push({
+      path: absolute.slice(REMOTE_ROOT.length + 1),
+      type: "file",
+      matchedBy: "content",
+      snippet: buildSnippet(record.slice(nul + 1), cleaned),
+    })
+  }
+  return results
+}
+
+/** Names and contents in one answer, for the full-page results view. */
 export async function searchRemote(
   query: string
 ): Promise<Array<SearchResult>> {
   requireHost()
-  const cleaned = query.trim()
-  if (!cleaned) return []
-
-  // Name matches come from the cached tree — instant and offline-safe.
-  const results = new Map<string, SearchResult>()
-  let tree: CachedResult<Array<RemoteEntry>> | null = null
-  try {
-    tree = await fetchTree()
-    const needle = cleaned.toLowerCase()
-    for (const entry of tree.value) {
-      if (entry.name.toLowerCase().includes(needle)) {
-        results.set(entry.path, {
-          path: entry.path,
-          type: entry.type,
-          matchedBy: "name",
-        })
-      }
-    }
-  } catch {
-    // fall through — content search below may still work
+  const [index, contents] = await Promise.allSettled([
+    fetchSearchIndex(),
+    searchRemoteContents(query),
+  ])
+  // Either half is useful on its own; fail only when the server gave neither.
+  if (index.status === "rejected" && contents.status === "rejected") {
+    throw new SshError("Could not reach the server")
   }
-
-  // Content matches need one remote grep; skip silently if unreachable.
-  // `-m1` keeps the first hit per file, `-HZ` prints "PATH\0matching line"
-  // (NUL keeps paths with colons unambiguous) so we can show a snippet.
-  try {
-    const output = await runRemoteRaw(
-      `find ${shellQuote(REMOTE_ROOT)} -type d \\( -name '.*' ! \\( ${VISIBLE_DOT_DIRECTORY_TEST} \\) -o ${FIND_PRUNE_EXPRESSION} \\) -prune -o -type f ! -type l \\( -name '*.md' -o -name '*.txt' -o -name '*.json' -o -name '*.jsonl' -o -name '*.html' \\) -print0 | xargs -0 grep -m1 -HIiZ -e ${shellQuote(cleaned)} 2>/dev/null | head -40`
-    )
-    for (const record of output.toString("utf-8").split("\n")) {
-      const nul = record.indexOf("\0")
-      if (nul === -1) continue
-      const absolute = record.slice(0, nul)
-      if (!absolute.startsWith(`${REMOTE_ROOT}/`)) continue
-      const path = absolute.slice(REMOTE_ROOT.length + 1)
-      if (!results.has(path)) {
-        results.set(path, {
-          path,
-          type: "file",
-          matchedBy: "content",
-          snippet: buildSnippet(record.slice(nul + 1), cleaned),
-        })
-      }
-    }
-  } catch {
-    if (!tree) throw new SshError("Could not reach the server")
-  }
-
-  const needle = cleaned.toLowerCase()
-  return [...results.values()].sort((a, b) => {
-    const sa = rankSearchResult(a, needle)
-    const sb = rankSearchResult(b, needle)
-    if (sa !== sb) return sa - sb
-    // Shorter paths usually mean shallower, more relevant "pages".
-    if (a.path.length !== b.path.length) return a.path.length - b.path.length
-    return a.path.localeCompare(b.path)
-  })
-}
-
-/**
- * Lower is better. Name matches outrank content matches, and within name
- * matches an exact filename beats a prefix beats a loose substring — so the
- * page you typed the name of lands at the top of the quick-open list.
- */
-function rankSearchResult(result: SearchResult, needle: string): number {
-  if (result.matchedBy === "content") return 4
-  const slash = result.path.lastIndexOf("/")
-  const name = (
-    slash === -1 ? result.path : result.path.slice(slash + 1)
-  ).toLowerCase()
-  if (name === needle) return 0
-  if (name.startsWith(needle)) return 1
-  if (name.includes(needle)) return 2
-  return 3
+  return mergeSearchResults(
+    index.status === "fulfilled"
+      ? matchNames(index.value.value, query, Infinity)
+      : [],
+    contents.status === "fulfilled" ? contents.value : []
+  )
 }
 
 /**

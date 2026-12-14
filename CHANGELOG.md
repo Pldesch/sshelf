@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Paste a path from "Copy path" into ⌘P / Ctrl+P and press Enter to open that
+  file or folder.
+
+### Changed
+
+- Quick open lists matching file names as you type, from the first letter, and
+  adds matches inside files when the server finds them.
+- File search skips Claude Code's own data in `~/.claude`, and hidden files.
+  Both can still be browsed or opened by pasting their path.
+
+### Fixed
+
+- A search with few matches could exceed the SSH timeout and make the app treat
+  the server as unreachable.
+- Searching for text with characters such as `[` or `.` now matches it
+  literally.
+
 ## [0.8.0] - 2026-10-04
 
 ### Added
